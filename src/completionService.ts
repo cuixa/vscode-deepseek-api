@@ -112,7 +112,7 @@ export class CompletionService {
     context: CompletionContext,
     signal: AbortSignal
   ): Promise<string> {
-    const client = new HttpDeepSeekClient(config);
+    const client = new HttpDeepSeekClient(config, this.output);
     const raw = await client.complete(context, signal);
     return postProcessCompletion(raw, context);
   }

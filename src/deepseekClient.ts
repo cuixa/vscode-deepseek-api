@@ -1,6 +1,13 @@
 import { ExtensionConfig } from './config';
 import { CompletionContext } from './contextBuilder';
 
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+
+class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export interface DeepSeekClient {
   complete(context: CompletionContext, signal: AbortSignal): Promise<string>;
   generateCommitMessage(diff: string, signal: AbortSignal): Promise<string>;
@@ -15,6 +22,7 @@ export interface SelectionQuestionContext {
 }
 
 interface CompletionChoice {
+  delta?: { content?: string };
   text?: string;
   finish_reason?: string;
   message?: {
@@ -24,6 +32,7 @@ interface CompletionChoice {
 }
 
 interface CompletionResponse {
+  model?: string;
   choices?: CompletionChoice[];
   error?: {
     message?: string;
@@ -35,7 +44,9 @@ interface CompletionResponse {
 export class HttpDeepSeekClient implements DeepSeekClient {
   private static readonly fimCooldownUntil = new Map<string, number>();
 
-  public constructor(private readonly config: ExtensionConfig) {}
+  private static readonly retryAfter = new Map<string, number>();
+
+  public constructor(private readonly config: ExtensionConfig, private readonly output: { appendLine(message: string): void }) {}
 
   public async complete(context: CompletionContext, signal: AbortSignal): Promise<string> {
     const fimCooldownKey = this.createFimCooldownKey();
@@ -46,10 +57,13 @@ export class HttpDeepSeekClient implements DeepSeekClient {
     try {
       return await this.completeWithFim(context, signal);
     } catch (error) {
-      if (signal.aborted) {
+      if (signal.aborted || !(error instanceof ApiError) ||
+          !([404, 405, 501].includes(error.status) ||
+            ([400, 422].includes(error.status) && /(?:fim|completion).*not supported|does not support.*(?:fim|completion)/i.test(error.message)))) {
         throw error;
       }
 
+      this.output.appendLine('FIM unavailable; switching to Chat.');
       this.coolDownFim(fimCooldownKey);
       return this.completeWithChat(context, signal);
     }
@@ -92,13 +106,13 @@ export class HttpDeepSeekClient implements DeepSeekClient {
 
     const data = await this.post(`${this.config.chatBaseUrl}/chat/completions`, body, signal);
     const text = data.choices?.[0]?.message?.content;
-    if (!text) {
-      throw new Error(`DeepSeek commit message generation returned no text. ${summarizeResponse(data)}`);
+    if (!text?.trim() || data.choices?.[0]?.finish_reason !== 'stop') {
+      throw new Error(`DeepSeek commit message generation did not complete. ${summarizeResponse(data)}`);
     }
     return text;
   }
 
-  public async answerSelection(context: SelectionQuestionContext, signal: AbortSignal): Promise<string> {
+  public async answerSelection(context: SelectionQuestionContext, signal: AbortSignal, onText: (answer: string) => void = () => {}): Promise<string> {
     const body = {
       model: this.config.model,
       thinking: {
@@ -128,16 +142,43 @@ export class HttpDeepSeekClient implements DeepSeekClient {
           ].join('\n')
         }
       ],
+      stream: true,
       max_tokens: this.config.selectionQuestionMaxTokens,
       temperature: this.config.temperature
     };
 
-    const data = await this.post(`${this.config.chatBaseUrl}/chat/completions`, body, signal);
-    const text = data.choices?.[0]?.message?.content;
-    if (!text) {
-      throw new Error(`DeepSeek selection question returned no text. ${summarizeResponse(data)}`);
+    const started = Date.now();
+    const response = await this.request(this.config.chatBaseUrl + '/chat/completions', body, signal);
+    if (!response.body) throw new Error('Missing answer stream.');
+    const stream = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream);
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    let answer = '';
+    let reason: string | undefined;
+    let model = body.model;
+    try {
+      for await (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') break;
+        const chunk: CompletionResponse = JSON.parse(payload);
+        if (chunk.error) throw new Error(chunk.error.message || 'Answer stream failed.');
+        model = chunk.model || model;
+        const choice = chunk.choices?.[0];
+        if (choice?.finish_reason) reason = choice.finish_reason;
+        if (choice?.delta?.content) {
+          answer += choice.delta.content;
+          onText(answer);
+        }
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
+      this.log('Chat selection', model, started, reason);
     }
-    return text;
+    if (!answer.trim() || (reason !== 'stop' && reason !== 'length')) {
+      throw new Error('Answer incomplete: ' + (reason || 'stream disconnected'));
+    }
+    return reason === 'length' ? answer + '\n\n_(Answer truncated.)_' : answer;
   }
 
   private async completeWithFim(context: CompletionContext, signal: AbortSignal): Promise<string> {
@@ -147,20 +188,17 @@ export class HttpDeepSeekClient implements DeepSeekClient {
       suffix: context.suffix,
       max_tokens: this.config.maxTokens,
       temperature: this.config.temperature,
-      stop: this.config.stop
+      stop: this.validStop()
     };
 
     const data = await this.post(`${this.config.baseUrl}/completions`, body, signal);
-    const text = data.choices?.[0]?.text;
-    if (!text) {
-      throw new Error('DeepSeek FIM returned no completion text.');
-    }
-    return text;
+    return data.choices?.[0]?.text ?? '';
   }
 
   private async completeWithChat(context: CompletionContext, signal: AbortSignal): Promise<string> {
     const body = {
       model: this.config.model,
+      thinking: { type: 'disabled' },
       messages: [
         {
           role: 'system',
@@ -189,7 +227,7 @@ export class HttpDeepSeekClient implements DeepSeekClient {
       ],
       max_tokens: this.config.maxTokens,
       temperature: this.config.temperature,
-      stop: this.config.stop
+      stop: this.validStop()
     };
 
     const data = await this.post(`${this.config.chatBaseUrl}/chat/completions`, body, signal);
@@ -198,6 +236,17 @@ export class HttpDeepSeekClient implements DeepSeekClient {
       throw new Error('DeepSeek chat fallback returned no completion text.');
     }
     return text;
+  }
+
+  private validStop(): string[] | undefined {
+    const stop = this.config.stop;
+    if (!Array.isArray(stop) || stop.length > 16) throw new Error('stop must contain at most 16 strings.');
+    for (const [index, value] of stop.entries()) {
+      if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 512) {
+        throw new Error('Invalid stop sequence #' + (index + 1) + ': expected 1–512 UTF-8 bytes.');
+      }
+    }
+    return stop.length ? stop : undefined;
   }
 
   private createFimCooldownKey(): string {
@@ -230,7 +279,25 @@ export class HttpDeepSeekClient implements DeepSeekClient {
     return true;
   }
 
-  private async post(url: string, body: unknown, signal: AbortSignal): Promise<CompletionResponse> {
+  private async post(url: string, body: { model: string }, signal: AbortSignal): Promise<CompletionResponse> {
+    const started = Date.now();
+    const response = await this.request(url, body, signal);
+    const data = await response.json() as CompletionResponse;
+    const reason = data.choices?.[0]?.finish_reason;
+    this.log(url.endsWith('/chat/completions') ? 'Chat' : 'FIM', data.model || body.model, started, reason);
+    if (reason !== 'stop' && reason !== 'length') throw new Error('Generation interrupted: ' + summarizeResponse(data));
+    return data;
+  }
+
+  private log(route: string, model: string, started: number, reason?: string): void {
+    this.output.appendLine([route, model, Date.now() - started + 'ms', 'finish=' + (reason || 'unknown')].join(' '));
+  }
+
+  private async request(url: string, body: unknown, signal: AbortSignal): Promise<Response> {
+    const origin = new URL(url).origin;
+    if ((HttpDeepSeekClient.retryAfter.get(origin) || 0) > Date.now()) {
+      throw new ApiError(429, 'DeepSeek rate limit: waiting before sending more requests.');
+    }
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -241,15 +308,17 @@ export class HttpDeepSeekClient implements DeepSeekClient {
       signal
     });
 
-    const responseText = await response.text();
-    const data = parseJson(responseText);
-
     if (!response.ok) {
-      const message = data.error?.message || response.statusText || `HTTP ${response.status}`;
-      throw new Error(`DeepSeek API error ${response.status}: ${message}`);
+      const data = parseJson(await response.text());
+      const hint = response.status === 401 ? ' Check your API key.' : response.status === 402 ? ' Check your balance.' : '';
+      if (response.status === 429) {
+        const header = response.headers.get('retry-after');
+        const delay = header && /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header || '') - Date.now();
+        HttpDeepSeekClient.retryAfter.set(origin, Date.now() + (delay > 0 ? delay : 30000));
+      }
+      throw new ApiError(response.status, 'DeepSeek HTTP ' + response.status + ': ' + (data.error?.message || response.statusText) + hint);
     }
-
-    return data;
+    return response;
   }
 }
 

@@ -2,7 +2,7 @@
   "name": "vscode-deepseek-api",
   "displayName": "DeepSeek Code Completion",
   "description": "Inline code completion for VS Code powered by the DeepSeek API.",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "publisher": "local-dev",
   "engines": {
     "vscode": "^1.92.0"
@@ -99,20 +99,13 @@
         },
         "deepseekCompletion.model": {
           "type": "string",
-          "default": "deepseek-v4-pro",
+          "default": "deepseek-v4.1-flash",
           "description": "DeepSeek model name."
         },
         "deepseekCompletion.commitMessageModel": {
           "type": "string",
-          "default": "deepseek-v4-flash",
+          "default": "deepseek-v4.1-flash",
           "description": "DeepSeek model used to generate Git commit messages."
-        },
-        "deepseekCompletion.commitMessageMaxDiffChars": {
-          "type": "number",
-          "default": 12000,
-          "minimum": 1000,
-          "maximum": 100000,
-          "description": "Maximum staged diff characters sent when generating a commit message."
         },
         "deepseekCompletion.selectionQuestionMaxChars": {
           "type": "number",
@@ -216,12 +209,28 @@
         "deepseekCompletion.stop": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "default": [
             "\n\n\n"
           ],
-          "description": "Stop sequences used for completion requests."
+          "description": "Stop sequences used for completion requests.",
+          "maxItems": 16
+        },
+        "deepseekCompletion.selectionFirstTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "maximum": 180000,
+          "description": "Timeout for the first answer text."
+        },
+        "deepseekCompletion.selectionIdleTimeoutMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 1000,
+          "maximum": 180000,
+          "description": "Timeout between answer text updates."
         }
       }
     }

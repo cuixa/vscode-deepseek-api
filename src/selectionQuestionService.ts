@@ -13,6 +13,7 @@ export class SelectionQuestionService implements vscode.Disposable {
     },
     rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed
   });
+  private activeRequest?: AbortController;
   private answerEditor: vscode.TextEditor | undefined;
   private readonly documentChangeDisposable = vscode.workspace.onDidChangeTextDocument((event) => {
     if (event.document === this.answerEditor?.document) {
@@ -31,6 +32,9 @@ export class SelectionQuestionService implements vscode.Disposable {
       return;
     }
 
+    const selection = editor.selection;
+    const version = editor.document.version;
+    const selectedText = editor.document.getText(selection);
     const config = await getConfig(this.secrets);
     if (!config.apiKey) {
       vscode.window.showWarningMessage('Set your DeepSeek API key before asking a question.');
@@ -45,14 +49,18 @@ export class SelectionQuestionService implements vscode.Disposable {
         return value.trim().length === 0 ? 'A question is required.' : undefined;
       }
     });
-    if (!question) {
+    if (!question || editor.document.isClosed || editor.document.version !== version) {
       return;
     }
 
-    const selectedText = editor.document.getText(editor.selection);
     const context = this.createContext(editor.document, selectedText, question.trim(), config.selectionQuestionMaxChars);
     const abortController = new AbortController();
-    const timeout = setTimeout(() => abortController.abort(), config.requestTimeoutMs);
+    this.activeRequest?.abort();
+    this.activeRequest = abortController;
+    const changed = vscode.workspace.onDidChangeTextDocument(event => {
+      if (event.document === editor.document) abortController.abort();
+    });
+    let timeout = setTimeout(() => abortController.abort(), config.selectionFirstTimeoutMs);
     const startedAt = Date.now();
 
     try {
@@ -62,11 +70,15 @@ export class SelectionQuestionService implements vscode.Disposable {
           title: 'Asking DeepSeek about selection...',
           cancellable: true
         },
-        async (_, token) => {
+        async (progress, token) => {
           const cancellation = token.onCancellationRequested(() => abortController.abort());
           try {
-            const client = new HttpDeepSeekClient(config);
-            return await client.answerSelection(context, abortController.signal);
+            const client = new HttpDeepSeekClient(config, this.output);
+            return await client.answerSelection(context, abortController.signal, answer => {
+              clearTimeout(timeout);
+              timeout = setTimeout(() => abortController.abort(), config.selectionIdleTimeoutMs);
+              progress.report({ message: answer.slice(-180) });
+            });
           } finally {
             cancellation.dispose();
           }
@@ -74,7 +86,9 @@ export class SelectionQuestionService implements vscode.Disposable {
       );
 
       this.output.appendLine(`Selection question answered in ${Date.now() - startedAt}ms.`);
-      await this.showAnswer(editor, editor.selection, context, answer);
+      if (!abortController.signal.aborted && !editor.document.isClosed && editor.document.version === version) {
+        await this.showAnswer(editor, selection, context, answer);
+      }
     } catch (error) {
       if (abortController.signal.aborted) {
         vscode.window.showInformationMessage('DeepSeek selection question was cancelled or timed out.');
@@ -84,11 +98,14 @@ export class SelectionQuestionService implements vscode.Disposable {
         vscode.window.showErrorMessage(message);
       }
     } finally {
+      changed.dispose();
+      if (this.activeRequest === abortController) this.activeRequest = undefined;
       clearTimeout(timeout);
     }
   }
 
   public dispose(): void {
+    this.activeRequest?.abort();
     this.clearAnswer();
     this.documentChangeDisposable.dispose();
     this.answerDecoration.dispose();

@@ -7,7 +7,8 @@ export interface ExtensionConfig {
   chatBaseUrl: string;
   model: string;
   commitMessageModel: string;
-  commitMessageMaxDiffChars: number;
+  selectionFirstTimeoutMs: number;
+  selectionIdleTimeoutMs: number;
   selectionQuestionMaxChars: number;
   selectionQuestionMaxTokens: number;
   maxTokens: number;
@@ -34,9 +35,10 @@ export async function getConfig(secrets: vscode.SecretStorage): Promise<Extensio
     apiKey: secretApiKey || config.get<string>('apiKey', ''),
     baseUrl: trimTrailingSlash(config.get<string>('baseUrl', 'https://api.deepseek.com/beta')),
     chatBaseUrl: trimTrailingSlash(config.get<string>('chatBaseUrl', 'https://api.deepseek.com')),
-    model: config.get<string>('model', 'deepseek-v4-pro'),
-    commitMessageModel: config.get<string>('commitMessageModel', 'deepseek-v4-flash'),
-    commitMessageMaxDiffChars: config.get<number>('commitMessageMaxDiffChars', 12000),
+    model: config.get<string>('model', 'deepseek-v4.1-flash'),
+    commitMessageModel: config.get<string>('commitMessageModel', 'deepseek-v4.1-flash'),
+    selectionFirstTimeoutMs: config.get<number>('selectionFirstTimeoutMs', 30000),
+    selectionIdleTimeoutMs: config.get<number>('selectionIdleTimeoutMs', 15000),
     selectionQuestionMaxChars: config.get<number>('selectionQuestionMaxChars', 20000),
     selectionQuestionMaxTokens: config.get<number>('selectionQuestionMaxTokens', 1024),
     maxTokens: config.get<number>('maxTokens', 128),

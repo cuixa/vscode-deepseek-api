@@ -39,14 +39,10 @@ export class CommitMessageService {
       return;
     }
 
-    let diff = await repository.diff(true);
+    const diff = await repository.diff(true);
     if (!diff.trim()) {
       vscode.window.showInformationMessage('Stage changes before generating a commit message.');
       return;
-    }
-
-    if (diff.length > config.commitMessageMaxDiffChars) {
-      diff = diff.slice(0, config.commitMessageMaxDiffChars);
     }
 
     const abortController = new AbortController();
@@ -60,12 +56,14 @@ export class CommitMessageService {
           title: 'Generating commit message with DeepSeek...'
         },
         async () => {
-          const client = new HttpDeepSeekClient(config);
+          const client = new HttpDeepSeekClient(config, this.output);
           return client.generateCommitMessage(diff, abortController.signal);
         }
       );
 
-      repository.inputBox.value = cleanCommitMessage(message);
+      const subject = cleanCommitMessage(message);
+      if (!subject) throw new Error('DeepSeek returned an empty commit message.');
+      repository.inputBox.value = subject;
       this.output.appendLine(`Commit message generated in ${Date.now() - startedAt}ms.`);
     } catch (error) {
       if (!abortController.signal.aborted) {
